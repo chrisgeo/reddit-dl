@@ -1,41 +1,34 @@
 use serde::Deserialize;
 
 use super::client::RedditClient;
-use super::types::Listing;
+use super::types::{Listing, Thing};
 use crate::error::Result;
 use crate::post::Post;
 
 /// Response from /api/v1/me/friends
 #[derive(Debug, Deserialize)]
-pub struct FriendsListResponse {
-    pub data: FriendsListData,
+struct FriendsListResponse {
+    data: FriendsListData,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct FriendsListData {
-    pub children: Vec<Friend>,
+struct FriendsListData {
+    children: Vec<Friend>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 pub struct Friend {
     pub name: String,
-    #[serde(default)]
-    pub date: Option<f64>,
-    #[serde(default)]
-    pub id: Option<String>,
 }
 
 /// A subreddit from /subreddits/mine/subscriber
-#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 pub struct Subreddit {
     pub display_name: String,
-    #[serde(default)]
-    pub url: Option<String>,
-    #[serde(default)]
-    pub subreddit_type: Option<String>,
 }
+
+/// One page of posts and the `after` token of the next page, if any.
+pub type PostPage = (Vec<Post>, Option<String>);
 
 /// Fetch the authenticated user's friends list
 pub async fn get_friends(client: &RedditClient) -> Result<Vec<Friend>> {
@@ -51,17 +44,12 @@ pub async fn get_subscriptions(
     after: Option<&str>,
 ) -> Result<(Vec<Subreddit>, Option<String>)> {
     let mut params = vec![("limit", "100")];
-    let after_owned;
-    if let Some(a) = after {
-        after_owned = a.to_string();
-        params.push(("after", &after_owned));
-    }
+    params.extend(after.map(|a| ("after", a)));
     let listing: Listing<Subreddit> = client
         .get_json("/subreddits/mine/subscriber", &params)
         .await?;
-    let subs: Vec<Subreddit> = listing.data.children.into_iter().map(|t| t.data).collect();
-    let next = listing.data.after;
-    Ok((subs, next))
+    let subs = listing.data.children.into_iter().map(|t| t.data).collect();
+    Ok((subs, listing.data.after))
 }
 
 /// Fetch posts from a user's profile (submitted)
@@ -70,70 +58,21 @@ pub async fn get_user_posts(
     username: &str,
     after: Option<&str>,
     limit: u32,
-) -> Result<(Vec<Post>, Option<String>)> {
-    let limit_str = limit.to_string();
-    let mut params = vec![
-        ("limit", limit_str.as_str()),
-        ("sort", "new"),
-        ("raw_json", "1"),
-    ];
-    let after_owned;
-    if let Some(a) = after {
-        after_owned = a.to_string();
-        params.push(("after", &after_owned));
-    }
-    let listing: Listing<Post> = client
-        .get_json(&format!("/user/{}/submitted", username), &params)
-        .await?;
-    let posts: Vec<Post> = listing.data.children.into_iter().map(|t| t.data).collect();
-    let next = listing.data.after;
-    Ok((posts, next))
+) -> Result<PostPage> {
+    let path = format!("/user/{}/submitted", username);
+    get_post_page(client, &path, &[("sort", "new")], after, limit).await
 }
 
-/// Fetch a user's saved posts.
-///
-/// Reddit's saved listing includes both t3 (link/post) and t1 (comment) items.
-/// We deserialize the whole listing as raw JSON values, then filter for `kind ==
-/// "t3"` entries and deserialize only those as `Post`.  This avoids a hard
-/// deserialization failure when the user has saved comments mixed in with posts.
+/// Fetch a user's saved posts. Saved comments are skipped, so a page can be
+/// empty even when more pages follow.
 pub async fn get_saved(
     client: &RedditClient,
     username: &str,
     after: Option<&str>,
     limit: u32,
-) -> Result<(Vec<Post>, Option<String>)> {
-    let limit_str = limit.to_string();
-    let mut params = vec![("limit", limit_str.as_str()), ("raw_json", "1")];
-    let after_owned;
-    if let Some(a) = after {
-        after_owned = a.to_string();
-        params.push(("after", &after_owned));
-    }
-
-    // Deserialize as raw JSON Values to tolerate mixed t3/t1 items without panicking.
-    let listing: Listing<serde_json::Value> = client
-        .get_json(&format!("/user/{}/saved", username), &params)
-        .await?;
-
-    let next = listing.data.after;
-
-    let mut posts: Vec<Post> = Vec::new();
-    for thing in listing.data.children {
-        // Only process t3 (link/post) items; silently skip t1 (comments) and
-        // any other unexpected kinds.
-        if thing.kind != "t3" {
-            tracing::debug!("Skipping saved item with kind={}", thing.kind);
-            continue;
-        }
-        match serde_json::from_value::<Post>(thing.data) {
-            Ok(post) => posts.push(post),
-            Err(e) => {
-                tracing::warn!("Failed to deserialize saved t3 post: {}", e);
-            }
-        }
-    }
-
-    Ok((posts, next))
+) -> Result<PostPage> {
+    let path = format!("/user/{}/saved", username);
+    get_post_page(client, &path, &[], after, limit).await
 }
 
 /// Fetch new posts from a subreddit
@@ -142,20 +81,38 @@ pub async fn get_subreddit_posts(
     subreddit: &str,
     after: Option<&str>,
     limit: u32,
-) -> Result<(Vec<Post>, Option<String>)> {
-    let limit_str = limit.to_string();
-    let mut params = vec![("limit", limit_str.as_str()), ("raw_json", "1")];
-    let after_owned;
-    if let Some(a) = after {
-        after_owned = a.to_string();
-        params.push(("after", &after_owned));
-    }
-    let listing: Listing<Post> = client
-        .get_json(&format!("/r/{}/new", subreddit), &params)
-        .await?;
-    let posts: Vec<Post> = listing.data.children.into_iter().map(|t| t.data).collect();
-    let next = listing.data.after;
-    Ok((posts, next))
+) -> Result<PostPage> {
+    let path = format!("/r/{}/new", subreddit);
+    get_post_page(client, &path, &[], after, limit).await
+}
+
+async fn get_post_page(
+    client: &RedditClient,
+    path: &str,
+    extra_params: &[(&str, &str)],
+    after: Option<&str>,
+    limit: u32,
+) -> Result<PostPage> {
+    let limit = limit.to_string();
+    let mut params = vec![("limit", limit.as_str()), ("raw_json", "1")];
+    params.extend_from_slice(extra_params);
+    params.extend(after.map(|a| ("after", a)));
+
+    let listing: Listing<serde_json::Value> = client.get_json(path, &params).await?;
+    Ok((parse_posts(listing.data.children), listing.data.after))
+}
+
+/// Keep only link posts (t3), so one odd item cannot fail the whole page.
+fn parse_posts(things: Vec<Thing<serde_json::Value>>) -> Vec<Post> {
+    things
+        .into_iter()
+        .filter(|thing| thing.kind == "t3")
+        .filter_map(|thing| {
+            serde_json::from_value(thing.data)
+                .inspect_err(|e| tracing::warn!("Skipping post that failed to parse: {}", e))
+                .ok()
+        })
+        .collect()
 }
 
 /// Fetch comments for a post
@@ -164,11 +121,38 @@ pub async fn get_post_comments(
     subreddit: &str,
     post_id: &str,
 ) -> Result<serde_json::Value> {
-    let resp: serde_json::Value = client
+    client
         .get_json(
             &format!("/r/{}/comments/{}", subreddit, post_id),
             &[("raw_json", "1")],
         )
-        .await?;
-    Ok(resp)
+        .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_posts_skips_comments_and_malformed_items() {
+        let listing: Listing<serde_json::Value> = serde_json::from_value(json!({
+            "data": {
+                "after": null,
+                "children": [
+                    {"kind": "t1", "data": {"id": "c1", "body": "a comment"}},
+                    {"kind": "t3", "data": {"id": "broken"}},
+                    {"kind": "t3", "data": {
+                        "id": "p1", "name": "t3_p1", "title": "T",
+                        "permalink": "/r/x/comments/p1", "created_utc": 1.0
+                    }},
+                ]
+            }
+        }))
+        .unwrap();
+
+        let posts = parse_posts(listing.data.children);
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].name, "t3_p1");
+    }
 }

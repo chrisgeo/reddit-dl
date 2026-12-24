@@ -9,7 +9,8 @@ pub enum MediaType {
     },
     RedditVideo {
         video_url: String,
-        audio_url: Option<String>,
+        /// Possible locations of the audio track, in order of preference.
+        audio_urls: Vec<String>,
     },
     RedditGallery,
     ImgurSingle {
@@ -29,7 +30,7 @@ pub enum MediaType {
 }
 
 /// Image file extensions we recognise as direct downloads.
-const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "mp4", "gifv"];
+pub const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "mp4", "gifv"];
 
 /// Inspect a post and decide what kind of download is needed.
 pub fn resolve_media_type(post: &Post) -> MediaType {
@@ -68,11 +69,14 @@ pub fn resolve_media_type(post: &Post) -> MediaType {
     if post.is_video {
         if let Some(media) = &post.media {
             if let Some(rv) = &media.reddit_video {
-                // Audio track lives at the same base URL with DASH_audio.mp4
-                let audio_url = derive_audio_url(&rv.fallback_url);
+                let is_silent = rv.is_gif || rv.has_audio == Some(false);
                 return MediaType::RedditVideo {
                     video_url: rv.fallback_url.clone(),
-                    audio_url,
+                    audio_urls: if is_silent {
+                        Vec::new()
+                    } else {
+                        audio_url_candidates(&rv.fallback_url)
+                    },
                 };
             }
         }
@@ -147,16 +151,21 @@ pub fn extension_from_url(url: &str) -> Option<String> {
     None
 }
 
-/// Attempt to derive the audio-only URL for a Reddit video.
-/// Reddit stores DASH streams; the audio track is at DASH_audio.mp4 alongside
-/// the video track (e.g. DASH_720.mp4 → DASH_audio.mp4).
-fn derive_audio_url(video_url: &str) -> Option<String> {
-    // Strip query params
-    let base = video_url.split('?').next()?;
-    // Find the last path segment and replace it with DASH_audio.mp4
-    let slash_pos = base.rfind('/')?;
-    let audio = format!("{}/DASH_audio.mp4", &base[..slash_pos]);
-    Some(audio)
+/// List where the audio track of a Reddit video may be. It sits next to the
+/// video stream, but Reddit has changed its name several times.
+fn audio_url_candidates(video_url: &str) -> Vec<String> {
+    const NAMES: [&str; 5] = [
+        "CMAF_AUDIO_128.mp4",
+        "CMAF_AUDIO_64.mp4",
+        "DASH_AUDIO_128.mp4",
+        "DASH_AUDIO_64.mp4",
+        "DASH_audio.mp4",
+    ];
+    let without_query = video_url.split('?').next().unwrap_or(video_url);
+    match without_query.rsplit_once('/') {
+        Some((base, _)) => NAMES.map(|name| format!("{}/{}", base, name)).to_vec(),
+        None => Vec::new(),
+    }
 }
 
 /// Return true if the URL looks like an imgur single-image page:
@@ -179,4 +188,45 @@ fn is_imgur_single(url: &str) -> bool {
         return segments.len() == 1;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn video_post(extra: serde_json::Value) -> Post {
+        let mut video = serde_json::json!({
+            "fallback_url": "https://v.redd.it/abc/DASH_720.mp4?source=fallback"
+        });
+        video
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(serde_json::json!({
+            "id": "v", "name": "t3_v", "title": "T", "permalink": "/", "created_utc": 0.0,
+            "url": "https://v.redd.it/abc", "is_video": true,
+            "media": {"reddit_video": video}
+        }))
+        .unwrap()
+    }
+
+    fn audio_urls(post: &Post) -> Vec<String> {
+        match resolve_media_type(post) {
+            MediaType::RedditVideo { audio_urls, .. } => audio_urls,
+            other => panic!("expected a Reddit video, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn video_audio_candidates_replace_the_stream_name() {
+        let urls = audio_urls(&video_post(serde_json::json!({})));
+        assert!(urls.contains(&"https://v.redd.it/abc/DASH_AUDIO_128.mp4".to_string()));
+        assert!(urls.contains(&"https://v.redd.it/abc/DASH_audio.mp4".to_string()));
+    }
+
+    #[test]
+    fn silent_videos_have_no_audio_candidates() {
+        assert!(audio_urls(&video_post(serde_json::json!({"is_gif": true}))).is_empty());
+        assert!(audio_urls(&video_post(serde_json::json!({"has_audio": false}))).is_empty());
+    }
 }

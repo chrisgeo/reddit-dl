@@ -1,122 +1,133 @@
-use futures_util::StreamExt;
-use std::path::Path;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
+
+use futures_util::StreamExt;
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 
+use super::resolver::extension_from_url;
 use crate::error::{Error, Result};
 use crate::post::Post;
 
 /// Maximum file size we are willing to download (500 MiB).
 const MAX_FILE_SIZE: u64 = 500 * 1024 * 1024;
 
-/// Number of extra attempts after the first failure for transient errors.
-const DOWNLOAD_RETRIES: u32 = 2;
+/// Total attempts per file for transient errors.
+const MAX_ATTEMPTS: u32 = 3;
 
 // ── Direct download ───────────────────────────────────────────────────────────
 
-/// Download a single URL to `path` using streaming (no full-file buffering).
+/// Download `url` to `path`, retrying transient errors.
 ///
-/// Retries up to `DOWNLOAD_RETRIES` additional times on transient network
-/// errors or 5xx responses.  Returns an immediate error (no retry) on 403/404.
-/// Deletes the output file and returns an error if the downloaded file is empty
-/// or exceeds `MAX_FILE_SIZE`.
+/// The data goes to a temp file first, so `path` only ever holds a complete file.
 pub async fn download_direct(http_client: &reqwest::Client, url: &str, path: &Path) -> Result<()> {
-    let total_attempts = DOWNLOAD_RETRIES + 1;
-    let mut last_err: Option<Error> = None;
+    create_parent_dir(path).await?;
+    let tmp = temp_path(path);
 
-    for attempt in 0..total_attempts {
-        if attempt > 0 {
-            let delay = Duration::from_secs(attempt as u64); // 1s, 2s
-            tracing::debug!(
-                "Retrying download (attempt {}/{}) for {} in {:?}",
-                attempt + 1,
-                total_attempts,
-                url,
-                delay
-            );
-            tokio::time::sleep(delay).await;
+    let result = match fetch_with_retry(http_client, url, &tmp).await {
+        Ok(()) => fs::rename(&tmp, path).await.map_err(Error::from),
+        Err(e) => Err(e),
+    };
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp).await;
+    }
+    result
+}
+
+/// Download numbered files (`1.jpg`, `2.png`, ...) into `dir`.
+///
+/// Files that already exist are kept, so a retry only fetches what is missing.
+/// Permanently unavailable files are skipped. If any file failed for another
+/// reason, returns that error after trying the rest.
+pub async fn download_numbered(
+    http_client: &reqwest::Client,
+    dir: &Path,
+    files: impl IntoIterator<Item = (usize, String, String)>,
+) -> Result<u32> {
+    let mut count = 0;
+    let mut retryable = None;
+
+    for (number, url, extension) in files {
+        let path = dir.join(format!("{}.{}", number, extension));
+        if fs::try_exists(&path).await? {
+            count += 1;
+            continue;
         }
-
-        match attempt_download_direct(http_client, url, path).await {
-            Ok(()) => return Ok(()),
+        match download_direct(http_client, &url, &path).await {
+            Ok(()) => count += 1,
             Err(e) => {
-                // Non-retryable errors: return immediately
-                if is_permanent_download_error(&e) {
-                    return Err(e);
+                tracing::warn!("Failed to download {}: {}", path.display(), e);
+                if !matches!(e, Error::Permanent(_)) {
+                    retryable = Some(e);
                 }
+            }
+        }
+    }
+
+    match retryable {
+        Some(e) => Err(e),
+        None => Ok(count),
+    }
+}
+
+async fn create_parent_dir(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).await?;
+    }
+    Ok(())
+}
+
+/// A temp path next to `path`, unique among the concurrent downloads.
+fn temp_path(path: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut name = OsString::from(path);
+    name.push(format!(".{}.part", COUNTER.fetch_add(1, Ordering::Relaxed)));
+    PathBuf::from(name)
+}
+
+async fn fetch_with_retry(http_client: &reqwest::Client, url: &str, path: &Path) -> Result<()> {
+    let mut attempt = 1;
+    loop {
+        match fetch(http_client, url, path).await {
+            Err(e @ (Error::Http(_) | Error::Other(_))) if attempt < MAX_ATTEMPTS => {
                 tracing::warn!(
                     "Transient error on download attempt {}/{} for {}: {}",
-                    attempt + 1,
-                    total_attempts,
+                    attempt,
+                    MAX_ATTEMPTS,
                     url,
                     e
                 );
-                last_err = Some(e);
+                tokio::time::sleep(Duration::from_secs(attempt.into())).await;
+                attempt += 1;
             }
+            result => return result,
         }
     }
-
-    Err(last_err.unwrap_or_else(|| {
-        Error::Other(format!(
-            "All {} download attempts failed for {}",
-            total_attempts, url
-        ))
-    }))
 }
 
-/// Single attempt at downloading a URL.  Returns a permanent error for 403/404
-/// and a transient error for network issues / 5xx.
-async fn attempt_download_direct(
-    http_client: &reqwest::Client,
-    url: &str,
-    path: &Path,
-) -> Result<()> {
-    let response = match http_client.get(url).send().await {
-        Ok(r) => r,
-        Err(e) => {
-            // Classify network errors
-            if e.is_timeout() || e.is_connect() {
-                return Err(Error::Http(e));
-            }
-            return Err(Error::Http(e));
+/// Single attempt at streaming a URL to a file.
+async fn fetch(http_client: &reqwest::Client, url: &str, path: &Path) -> Result<()> {
+    let response = http_client.get(url).send().await.map_err(|e| {
+        if e.is_builder() || e.is_redirect() {
+            Error::Permanent(format!("Cannot request {}: {}", url, e))
+        } else {
+            Error::Http(e)
         }
+    })?;
+    check_status(&response, url)?;
+
+    let too_large = || {
+        Error::Permanent(format!(
+            "File exceeds the limit of {} bytes: {}",
+            MAX_FILE_SIZE, url
+        ))
     };
-
-    let status = response.status();
-    let status_u16 = status.as_u16();
-
-    // Permanent failures — don't retry
-    if status_u16 == 403 || status_u16 == 404 {
-        return Err(Error::Other(format!(
-            "HTTP {} (permanent) downloading {}",
-            status, url
-        )));
-    }
-
-    if !status.is_success() {
-        return Err(Error::Other(format!("HTTP {} downloading {}", status, url)));
-    }
-
-    // Check Content-Length up front to avoid wasting time on huge files
-    if let Some(content_length) = response.content_length() {
-        if content_length > MAX_FILE_SIZE {
-            tracing::warn!(
-                "Skipping {}: Content-Length {} exceeds limit of {} bytes",
-                url,
-                content_length,
-                MAX_FILE_SIZE
-            );
-            return Err(Error::Other(format!(
-                "File too large ({} bytes, limit {} bytes): {}",
-                content_length, MAX_FILE_SIZE, url
-            )));
-        }
-    }
-
-    // Ensure parent directory exists
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).await?;
+    if response.content_length() > Some(MAX_FILE_SIZE) {
+        return Err(too_large());
     }
 
     let mut file = fs::File::create(path).await?;
@@ -126,44 +137,33 @@ async fn attempt_download_direct(
     while let Some(chunk) = stream.next().await {
         let bytes = chunk?;
         bytes_written += bytes.len() as u64;
-
-        // Guard against servers that lie about Content-Length
+        // Guard against servers that omit Content-Length
         if bytes_written > MAX_FILE_SIZE {
-            drop(file);
-            let _ = fs::remove_file(path).await;
-            tracing::warn!(
-                "Aborting download of {}: exceeded {} bytes during streaming",
-                url,
-                MAX_FILE_SIZE
-            );
-            return Err(Error::Other(format!(
-                "File too large (exceeded {} bytes during download): {}",
-                MAX_FILE_SIZE, url
-            )));
+            return Err(too_large());
         }
-
         file.write_all(&bytes).await?;
     }
     file.flush().await?;
 
-    // Empty response body — clean up and report error
     if bytes_written == 0 {
-        drop(file);
-        let _ = fs::remove_file(path).await;
         return Err(Error::Other(format!(
             "Empty response body (0 bytes) for {}",
             url
         )));
     }
-
     Ok(())
 }
 
-/// Returns true if the error is permanent and should not be retried.
-fn is_permanent_download_error(e: &Error) -> bool {
-    match e {
-        Error::Other(msg) => msg.contains("HTTP 403") || msg.contains("HTTP 404"),
-        _ => false,
+/// Turn an HTTP error status into a permanent or a retryable error.
+pub fn check_status(response: &reqwest::Response, url: &str) -> Result<()> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    let message = format!("HTTP {} for {}", status, url);
+    match status.as_u16() {
+        400 | 403 | 404 | 410 | 451 => Err(Error::Permanent(message)),
+        _ => Err(Error::Other(message)),
     }
 }
 
@@ -171,337 +171,272 @@ fn is_permanent_download_error(e: &Error) -> bool {
 
 /// Download a Reddit video.
 ///
-/// If `audio_url` is provided and ffmpeg is available, the video and audio
-/// streams are merged into a single MP4.  Otherwise only the video stream is
-/// saved and a warning is logged.
+/// Reddit serves audio as a separate stream. The first of `audio_urls` that
+/// exists is merged in with ffmpeg; without audio or ffmpeg the result is
+/// video-only.
 pub async fn download_reddit_video(
     http_client: &reqwest::Client,
     video_url: &str,
-    audio_url: Option<&str>,
+    audio_urls: &[String],
     path: &Path,
 ) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).await?;
+    if audio_urls.is_empty() || !has_ffmpeg().await {
+        return download_direct(http_client, video_url, path).await;
     }
 
-    // Build temp paths next to the final output so rename is cheap.
-    let base = path.with_extension("");
-    let tmp_video = base.with_extension("_video.mp4.tmp");
-    let tmp_audio = base.with_extension("_audio.mp4.tmp");
+    create_parent_dir(path).await?;
+    let video = temp_path(path);
+    let audio = temp_path(path);
+    let merged = temp_path(path);
 
-    // Download video stream
-    download_to_file(http_client, video_url, &tmp_video).await?;
+    let result = async {
+        fetch_with_retry(http_client, video_url, &video).await?;
 
-    if let Some(aurl) = audio_url {
-        // Try downloading the audio track; Reddit doesn't always have one.
-        match download_to_file(http_client, aurl, &tmp_audio).await {
-            Ok(()) if has_ffmpeg() => {
-                // Merge with ffmpeg
-                let status = tokio::process::Command::new("ffmpeg")
-                    .args([
-                        "-y",
-                        "-i",
-                        &tmp_video.to_string_lossy(),
-                        "-i",
-                        &tmp_audio.to_string_lossy(),
-                        "-c",
-                        "copy",
-                        &path.to_string_lossy(),
-                    ])
-                    .status()
-                    .await
-                    .map_err(|e| Error::Other(format!("ffmpeg exec failed: {}", e)))?;
+        let has_audio = fetch_first_available(http_client, audio_urls, &audio).await?;
+        let source = if has_audio && merge_streams(&video, &audio, &merged).await? {
+            &merged
+        } else {
+            tracing::warn!("Saving video without audio: {}", path.display());
+            &video
+        };
+        fs::rename(source, path).await?;
+        Ok(())
+    }
+    .await;
 
-                // Clean up temps regardless of ffmpeg result
-                let _ = fs::remove_file(&tmp_video).await;
-                let _ = fs::remove_file(&tmp_audio).await;
+    for tmp in [&video, &audio, &merged] {
+        let _ = fs::remove_file(tmp).await;
+    }
+    result
+}
 
-                if !status.success() {
-                    return Err(Error::Other(format!(
-                        "ffmpeg exited with status {} for {}",
-                        status,
-                        path.display()
-                    )));
-                }
-                return Ok(());
-            }
-            Ok(()) => {
-                // Audio downloaded but no ffmpeg — save video-only
-                tracing::warn!("ffmpeg not found; saving video-only for {}", path.display());
-                let _ = fs::remove_file(&tmp_audio).await;
-            }
-            Err(e) => {
-                // Audio track unavailable (404 etc.) — save video-only
-                tracing::warn!(
-                    "Could not download audio track ({}); saving video-only for {}",
-                    e,
-                    path.display()
-                );
-            }
+/// Fetch the first URL that exists. Returns false if none do.
+async fn fetch_first_available(
+    http_client: &reqwest::Client,
+    urls: &[String],
+    path: &Path,
+) -> Result<bool> {
+    for url in urls {
+        match fetch_with_retry(http_client, url, path).await {
+            Ok(()) => return Ok(true),
+            Err(Error::Permanent(_)) => continue,
+            Err(e) => return Err(e),
         }
     }
+    Ok(false)
+}
 
-    // No audio or merge skipped: rename video temp to final path
-    fs::rename(&tmp_video, path).await?;
-    Ok(())
+/// Merge video and audio without re-encoding. Returns false if ffmpeg failed.
+async fn merge_streams(video: &Path, audio: &Path, output: &Path) -> Result<bool> {
+    let status = tokio::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-loglevel", "error", "-y", "-i"])
+        .arg(video)
+        .arg("-i")
+        .arg(audio)
+        // The temp name has no .mp4 extension, so the format must be explicit.
+        .args(["-c", "copy", "-f", "mp4"])
+        .arg(output)
+        .status()
+        .await?;
+    Ok(status.success())
+}
+
+/// Return `true` if `ffmpeg` is available on `$PATH`. Probed once per run.
+async fn has_ffmpeg() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    if let Some(available) = AVAILABLE.get() {
+        return *available;
+    }
+
+    let available = tokio::process::Command::new("ffmpeg")
+        .arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .is_ok_and(|status| status.success());
+    if AVAILABLE.set(available).is_ok() && !available {
+        tracing::warn!("ffmpeg not found; Reddit videos will be saved without audio");
+    }
+    available
 }
 
 // ── Reddit gallery ────────────────────────────────────────────────────────────
 
-/// Download every image in a Reddit gallery.
-///
-/// Files are written into `gallery_dir` as `1.jpg`, `2.png`, etc., preserving
-/// the ordering from `gallery_data.items`.  Returns the number of files saved.
+/// Download every image in a Reddit gallery, numbered in gallery order.
 pub async fn download_gallery(
     http_client: &reqwest::Client,
     post: &Post,
     gallery_dir: &Path,
 ) -> Result<u32> {
-    let gallery_data = match &post.gallery_data {
-        Some(gd) => gd,
-        None => {
-            tracing::warn!("Post {} marked as gallery but has no gallery_data", post.id);
-            return Ok(0);
-        }
+    download_numbered(http_client, gallery_dir, gallery_files(post)).await
+}
+
+/// List the (number, url, extension) of each usable gallery item.
+fn gallery_files(post: &Post) -> Vec<(usize, String, String)> {
+    let (Some(gallery), Some(metadata)) = (&post.gallery_data, &post.media_metadata) else {
+        tracing::warn!("Gallery post {} has no gallery data", post.id);
+        return Vec::new();
     };
-    let media_metadata = match &post.media_metadata {
-        Some(mm) => mm,
-        None => {
+
+    let mut files = Vec::new();
+    for (index, item) in gallery.items.iter().enumerate() {
+        let source = metadata
+            .get(&item.media_id)
+            .filter(|meta| meta.status.is_empty() || meta.status == "valid")
+            .and_then(|meta| Some((meta, meta.s.as_ref()?)));
+        let Some((meta, source)) = source else {
             tracing::warn!(
-                "Post {} marked as gallery but has no media_metadata",
+                "Gallery item {} of post {} is not available",
+                item.media_id,
                 post.id
             );
-            return Ok(0);
-        }
-    };
-
-    fs::create_dir_all(gallery_dir).await?;
-
-    let mut count = 0u32;
-    for (index, item) in gallery_data.items.iter().enumerate() {
-        let number = index + 1; // 1-based
-        let media_id = &item.media_id;
-
-        let meta = match media_metadata.get(media_id) {
-            Some(m) => m,
-            None => {
-                tracing::warn!(
-                    "Gallery item {} not found in media_metadata for post {}",
-                    media_id,
-                    post.id
-                );
-                continue;
-            }
-        };
-
-        if meta.status != "valid" && !meta.status.is_empty() {
-            tracing::warn!(
-                "Gallery item {} has status '{}', skipping",
-                media_id,
-                meta.status
-            );
             continue;
-        }
-
-        let source = match &meta.s {
-            Some(s) => s,
-            None => {
-                tracing::warn!("Gallery item {} has no source URL", media_id);
-                continue;
-            }
         };
 
-        // Prefer the mp4 for animated images, then the direct URL
-        let raw_url = source
-            .mp4
-            .as_deref()
-            .or(source.u.as_deref())
-            .or(source.gif.as_deref());
-
-        let raw_url = match raw_url {
-            Some(u) => u,
-            None => {
-                tracing::warn!("Gallery item {} has no usable URL", media_id);
-                continue;
-            }
+        // Prefer the mp4 for animated images. Its URL path and the item's MIME
+        // type both still say "gif", so the extension must be set here.
+        let (url, extension) = if let Some(mp4) = &source.mp4 {
+            (mp4, "mp4".to_string())
+        } else if let Some(url) = source.u.as_ref().or(source.gif.as_ref()) {
+            let extension = ext_from_mime(&meta.m)
+                .map(str::to_string)
+                .or_else(|| extension_from_url(url))
+                .unwrap_or_else(|| "jpg".to_string());
+            (url, extension)
+        } else {
+            tracing::warn!("Gallery item {} has no usable URL", item.media_id);
+            continue;
         };
 
-        // Gallery URLs have HTML-encoded `&amp;` — decode them
-        let url = raw_url.replace("&amp;", "&");
-
-        // Derive extension from MIME type or URL
-        let ext = ext_from_mime(&meta.m)
-            .or_else(|| crate::download::resolver::extension_from_url(&url))
-            .unwrap_or_else(|| "jpg".to_string());
-
-        let file_path = gallery_dir.join(format!("{}.{}", number, ext));
-
-        tracing::debug!(
-            "Downloading gallery item {}/{}: {}",
-            number,
-            gallery_data.items.len(),
-            url
-        );
-
-        match download_direct(http_client, &url, &file_path).await {
-            Ok(()) => count += 1,
-            Err(e) => {
-                tracing::warn!(
-                    "Failed to download gallery item {} for post {}: {}",
-                    number,
-                    post.id,
-                    e
-                );
-            }
-        }
+        files.push((index + 1, url.replace("&amp;", "&"), extension));
     }
-
-    Ok(count)
-}
-
-// ── ffmpeg probe ──────────────────────────────────────────────────────────────
-
-/// Return `true` if `ffmpeg` is available on `$PATH`.
-pub fn has_ffmpeg() -> bool {
-    std::process::Command::new("ffmpeg")
-        .arg("-version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
-// ── internal helpers ──────────────────────────────────────────────────────────
-
-/// Stream-download `url` to `path`.  Retries up to `DOWNLOAD_RETRIES` times on
-/// transient errors.  Returns an immediate error (no retry) on 403/404.
-/// Also enforces the `MAX_FILE_SIZE` limit and errors on empty responses.
-async fn download_to_file(http_client: &reqwest::Client, url: &str, path: &Path) -> Result<()> {
-    let total_attempts = DOWNLOAD_RETRIES + 1;
-    let mut last_err: Option<Error> = None;
-
-    for attempt in 0..total_attempts {
-        if attempt > 0 {
-            let delay = Duration::from_secs(attempt as u64);
-            tracing::debug!(
-                "Retrying download_to_file (attempt {}/{}) for {} in {:?}",
-                attempt + 1,
-                total_attempts,
-                url,
-                delay
-            );
-            tokio::time::sleep(delay).await;
-        }
-
-        match attempt_download_to_file(http_client, url, path).await {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                if is_permanent_download_error(&e) {
-                    return Err(e);
-                }
-                tracing::warn!(
-                    "Transient error on download_to_file attempt {}/{} for {}: {}",
-                    attempt + 1,
-                    total_attempts,
-                    url,
-                    e
-                );
-                last_err = Some(e);
-            }
-        }
-    }
-
-    Err(last_err.unwrap_or_else(|| {
-        Error::Other(format!(
-            "All {} download attempts failed for {}",
-            total_attempts, url
-        ))
-    }))
-}
-
-/// Single attempt at streaming a URL to a file.
-async fn attempt_download_to_file(
-    http_client: &reqwest::Client,
-    url: &str,
-    path: &Path,
-) -> Result<()> {
-    let response = http_client.get(url).send().await.map_err(Error::Http)?;
-    let status = response.status();
-    let status_u16 = status.as_u16();
-
-    if status_u16 == 403 || status_u16 == 404 {
-        return Err(Error::Other(format!(
-            "HTTP {} (permanent) for {}",
-            status, url
-        )));
-    }
-
-    if !status.is_success() {
-        return Err(Error::Other(format!("HTTP {} for {}", status, url)));
-    }
-
-    // Reject oversized files before writing anything
-    if let Some(content_length) = response.content_length() {
-        if content_length > MAX_FILE_SIZE {
-            tracing::warn!(
-                "Skipping {}: Content-Length {} exceeds limit of {} bytes",
-                url,
-                content_length,
-                MAX_FILE_SIZE
-            );
-            return Err(Error::Other(format!(
-                "File too large ({} bytes, limit {}): {}",
-                content_length, MAX_FILE_SIZE, url
-            )));
-        }
-    }
-
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).await?;
-    }
-
-    let mut file = fs::File::create(path).await?;
-    let mut stream = response.bytes_stream();
-    let mut bytes_written: u64 = 0;
-
-    while let Some(chunk) = stream.next().await {
-        let bytes = chunk?;
-        bytes_written += bytes.len() as u64;
-
-        if bytes_written > MAX_FILE_SIZE {
-            drop(file);
-            let _ = fs::remove_file(path).await;
-            return Err(Error::Other(format!(
-                "File too large (exceeded {} bytes during download): {}",
-                MAX_FILE_SIZE, url
-            )));
-        }
-
-        file.write_all(&bytes).await?;
-    }
-    file.flush().await?;
-
-    if bytes_written == 0 {
-        drop(file);
-        let _ = fs::remove_file(path).await;
-        return Err(Error::Other(format!(
-            "Empty response body (0 bytes) for {}",
-            url
-        )));
-    }
-
-    Ok(())
+    files
 }
 
 /// Map a MIME type string to a file extension.
-fn ext_from_mime(mime: &str) -> Option<String> {
+pub fn ext_from_mime(mime: &str) -> Option<&'static str> {
     match mime {
-        "image/jpeg" | "image/jpg" => Some("jpg".to_string()),
-        "image/png" => Some("png".to_string()),
-        "image/gif" => Some("gif".to_string()),
-        "image/webp" => Some("webp".to_string()),
-        "video/mp4" => Some("mp4".to_string()),
+        "image/jpeg" | "image/jpg" => Some("jpg"),
+        "image/png" => Some("png"),
+        "image/gif" => Some("gif"),
+        "image/webp" => Some("webp"),
+        "video/mp4" => Some("mp4"),
         _ => None,
+    }
+}
+
+// ── tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    /// Serve one canned response per connection, in order. Returns the base URL.
+    async fn serve(responses: Vec<&'static str>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            for response in responses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                let _ = socket.read(&mut request).await.unwrap();
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        url
+    }
+
+    fn client() -> reqwest::Client {
+        reqwest::Client::builder().no_proxy().build().unwrap()
+    }
+
+    fn file_names(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata";
+    const TRUNCATED: &str = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\ndata";
+    const NOT_FOUND: &str =
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    #[tokio::test]
+    async fn download_retries_a_truncated_response() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jpg");
+        let url = serve(vec![TRUNCATED, OK]).await;
+
+        download_direct(&client(), &url, &path).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "data");
+        assert_eq!(file_names(dir.path()), ["a.jpg"]);
+    }
+
+    #[tokio::test]
+    async fn download_leaves_no_file_when_every_attempt_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = serve(vec![TRUNCATED; MAX_ATTEMPTS as usize]).await;
+
+        let result = download_direct(&client(), &url, &dir.path().join("a.jpg")).await;
+        assert!(matches!(result, Err(Error::Http(_))));
+        assert!(file_names(dir.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn download_reports_404_as_permanent_without_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = serve(vec![NOT_FOUND]).await;
+
+        let result = download_direct(&client(), &url, &dir.path().join("a.jpg")).await;
+        assert!(matches!(result, Err(Error::Permanent(_))));
+    }
+
+    #[tokio::test]
+    async fn numbered_download_keeps_existing_and_skips_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("1.jpg"), "old").unwrap();
+        let url = serve(vec![NOT_FOUND, OK]).await;
+
+        let files = (1..=3).map(|n| (n, url.clone(), "jpg".to_string()));
+        let count = download_numbered(&client(), dir.path(), files)
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
+        let mut names = file_names(dir.path());
+        names.sort();
+        assert_eq!(names, ["1.jpg", "3.jpg"]);
+    }
+
+    #[test]
+    fn gallery_files_use_mp4_extension_for_animated_items() {
+        let post: Post = serde_json::from_value(serde_json::json!({
+            "id": "g", "name": "t3_g", "title": "T", "permalink": "/", "created_utc": 0.0,
+            "gallery_data": {"items": [{"media_id": "a"}, {"media_id": "gone"}, {"media_id": "b"}]},
+            "media_metadata": {
+                "a": {"status": "valid", "m": "image/gif", "s": {
+                    "gif": "https://i.redd.it/a.gif",
+                    "mp4": "https://preview.redd.it/a.gif?format=mp4&amp;s=1"
+                }},
+                "b": {"status": "valid", "m": "image/png", "s": {"u": "https://i.redd.it/b.png"}}
+            }
+        }))
+        .unwrap();
+
+        assert_eq!(
+            gallery_files(&post),
+            [
+                (
+                    1,
+                    "https://preview.redd.it/a.gif?format=mp4&s=1".to_string(),
+                    "mp4".to_string()
+                ),
+                (3, "https://i.redd.it/b.png".to_string(), "png".to_string()),
+            ]
+        );
     }
 }

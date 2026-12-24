@@ -35,10 +35,10 @@ RUN --mount=type=cache,target=/build/target,sharing=locked \
 FROM debian:bookworm-slim AS runtime
 
 # tini: PID-1 for clean SIGINT/SIGTERM propagation to the tokio runtime.
-# ca-certificates: harmless fallback if the TLS stack is ever swapped
-# away from rustls+webpki-roots.
+# ca-certificates: required, rustls verifies against the system trust store.
+# ffmpeg: merges the separate audio and video streams of Reddit videos.
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates tini && \
+    apt-get install -y --no-install-recommends ca-certificates ffmpeg tini && \
     rm -rf /var/lib/apt/lists/*
 
 RUN useradd --uid 1000 --create-home --home-dir /home/app --shell /usr/sbin/nologin app && \

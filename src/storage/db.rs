@@ -1,4 +1,4 @@
-use crate::error::{Error, Result};
+use crate::error::Result;
 use rusqlite::{params, Connection};
 use std::path::Path;
 
@@ -31,16 +31,15 @@ pub struct Database {
 
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
-        let conn = Connection::open(path).map_err(|e| Error::Db(e.to_string()))?;
+        let conn = Connection::open(path)?;
         let db = Self { conn };
         db.init()?;
         Ok(db)
     }
 
     fn init(&self) -> Result<()> {
-        self.conn
-            .execute_batch(
-                "
+        self.conn.execute_batch(
+            "
             CREATE TABLE IF NOT EXISTS posts (
                 id TEXT PRIMARY KEY,
                 source_type TEXT NOT NULL,
@@ -62,66 +61,72 @@ impl Database {
                 PRIMARY KEY (source_type, source_name)
             );
         ",
-            )
-            .map_err(|e| Error::Db(e.to_string()))?;
+        )?;
         Ok(())
     }
 
     /// Check if a post has already been downloaded.
     pub fn is_downloaded(&self, post_id: &str) -> Result<bool> {
-        let count: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM posts WHERE id = ?1",
-                params![post_id],
-                |row| row.get(0),
-            )
-            .map_err(|e| Error::Db(e.to_string()))?;
-        Ok(count > 0)
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM posts WHERE id = ?1)",
+            params![post_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Get (post_id, title) of every post recorded for a source.
+    pub fn get_titles(
+        &self,
+        source_type: &str,
+        source_name: &str,
+    ) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, COALESCE(title, '') FROM posts
+             WHERE source_type = ?1 AND source_name = ?2",
+        )?;
+        let titles = stmt
+            .query_map(params![source_type, source_name], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(titles)
     }
 
     /// Record a downloaded post. Uses INSERT OR IGNORE so duplicate calls are no-ops.
     pub fn record_post(&self, p: RecordPost<'_>) -> Result<()> {
         let downloaded_at = chrono::Utc::now().timestamp();
-        self.conn
-            .execute(
-                "INSERT OR IGNORE INTO posts
+        self.conn.execute(
+            "INSERT OR IGNORE INTO posts
                     (id, source_type, source_name, title, author, permalink,
                      created_utc, downloaded_at, media_count)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    p.post_id,
-                    p.source_type,
-                    p.source_name,
-                    p.title,
-                    p.author,
-                    p.permalink,
-                    p.created_utc as i64,
-                    downloaded_at,
-                    p.media_count,
-                ],
-            )
-            .map_err(|e| Error::Db(e.to_string()))?;
+            params![
+                p.post_id,
+                p.source_type,
+                p.source_name,
+                p.title,
+                p.author,
+                p.permalink,
+                p.created_utc as i64,
+                downloaded_at,
+                p.media_count,
+            ],
+        )?;
         Ok(())
     }
 
     /// Get the saved cursor for a source, if any.
     pub fn get_cursor(&self, source_type: &str, source_name: &str) -> Result<Option<Cursor>> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT last_post_id, last_post_utc FROM cursors
+        let mut stmt = self.conn.prepare(
+            "SELECT last_post_id, last_post_utc FROM cursors
                  WHERE source_type = ?1 AND source_name = ?2",
-            )
-            .map_err(|e| Error::Db(e.to_string()))?;
+        )?;
 
-        let mut rows = stmt
-            .query(params![source_type, source_name])
-            .map_err(|e| Error::Db(e.to_string()))?;
+        let mut rows = stmt.query(params![source_type, source_name])?;
 
-        if let Some(row) = rows.next().map_err(|e| Error::Db(e.to_string()))? {
-            let last_post_id: String = row.get(0).map_err(|e| Error::Db(e.to_string()))?;
-            let last_post_utc: i64 = row.get(1).map_err(|e| Error::Db(e.to_string()))?;
+        if let Some(row) = rows.next()? {
+            let last_post_id: String = row.get(0)?;
+            let last_post_utc: i64 = row.get(1)?;
             Ok(Some(Cursor {
                 last_post_id,
                 last_post_utc,
@@ -140,20 +145,18 @@ impl Database {
         last_post_utc: i64,
     ) -> Result<()> {
         let updated_at = chrono::Utc::now().timestamp();
-        self.conn
-            .execute(
-                "INSERT OR REPLACE INTO cursors
+        self.conn.execute(
+            "INSERT OR REPLACE INTO cursors
                     (source_type, source_name, last_post_id, last_post_utc, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    source_type,
-                    source_name,
-                    last_post_id,
-                    last_post_utc,
-                    updated_at
-                ],
-            )
-            .map_err(|e| Error::Db(e.to_string()))?;
+            params![
+                source_type,
+                source_name,
+                last_post_id,
+                last_post_utc,
+                updated_at
+            ],
+        )?;
         Ok(())
     }
 
@@ -161,18 +164,15 @@ impl Database {
     pub fn get_stats(&self) -> Result<Stats> {
         let total_posts: u64 = self
             .conn
-            .query_row("SELECT COUNT(*) FROM posts", [], |row| row.get::<_, i64>(0))
-            .map_err(|e| Error::Db(e.to_string()))? as u64;
+            .query_row("SELECT COUNT(*) FROM posts", [], |row| row.get::<_, i64>(0))?
+            as u64;
 
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT source_type, source_name, COUNT(*) as cnt
+        let mut stmt = self.conn.prepare(
+            "SELECT source_type, source_name, COUNT(*) as cnt
                  FROM posts
                  GROUP BY source_type, source_name
                  ORDER BY source_type, source_name",
-            )
-            .map_err(|e| Error::Db(e.to_string()))?;
+        )?;
 
         let posts_by_source = stmt
             .query_map([], |row| {
@@ -180,10 +180,8 @@ impl Database {
                 let source_name: String = row.get(1)?;
                 let count: i64 = row.get(2)?;
                 Ok((source_type, source_name, count as u64))
-            })
-            .map_err(|e| Error::Db(e.to_string()))?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| Error::Db(e.to_string()))?;
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
 
         Ok(Stats {
             total_posts,
@@ -193,14 +191,11 @@ impl Database {
 
     /// Get all cursors for display. Returns (source_type, source_name, cursor, updated_at).
     pub fn get_all_cursors(&self) -> Result<Vec<(String, String, Cursor, i64)>> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT source_type, source_name, last_post_id, last_post_utc, updated_at
+        let mut stmt = self.conn.prepare(
+            "SELECT source_type, source_name, last_post_id, last_post_utc, updated_at
                  FROM cursors
                  ORDER BY source_type, source_name",
-            )
-            .map_err(|e| Error::Db(e.to_string()))?;
+        )?;
 
         let rows = stmt
             .query_map([], |row| {
@@ -218,34 +213,10 @@ impl Database {
                     },
                     updated_at,
                 ))
-            })
-            .map_err(|e| Error::Db(e.to_string()))?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| Error::Db(e.to_string()))?;
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
 
         Ok(rows)
-    }
-
-    /// Begin a transaction (for atomic batch operations).
-    pub fn begin_transaction(&self) -> Result<()> {
-        self.conn
-            .execute_batch("BEGIN TRANSACTION")
-            .map_err(|e| Error::Db(e.to_string()))
-    }
-
-    /// Commit a transaction.
-    pub fn commit(&self) -> Result<()> {
-        self.conn
-            .execute_batch("COMMIT")
-            .map_err(|e| Error::Db(e.to_string()))
-    }
-
-    /// Rollback a transaction.
-    #[allow(dead_code)]
-    pub fn rollback(&self) -> Result<()> {
-        self.conn
-            .execute_batch("ROLLBACK")
-            .map_err(|e| Error::Db(e.to_string()))
     }
 }
 
@@ -394,43 +365,5 @@ mod tests {
 
         let cursors = db.get_all_cursors().unwrap();
         assert_eq!(cursors.len(), 2);
-    }
-
-    #[test]
-    fn test_transaction_commit() {
-        let db = open_temp_db();
-        db.begin_transaction().unwrap();
-        db.record_post(RecordPost {
-            post_id: "tx1",
-            source_type: "subreddit",
-            source_name: "test",
-            title: "T",
-            author: "u",
-            permalink: "/",
-            created_utc: 0.0,
-            media_count: 0,
-        })
-        .unwrap();
-        db.commit().unwrap();
-        assert!(db.is_downloaded("tx1").unwrap());
-    }
-
-    #[test]
-    fn test_transaction_rollback() {
-        let db = open_temp_db();
-        db.begin_transaction().unwrap();
-        db.record_post(RecordPost {
-            post_id: "tx2",
-            source_type: "subreddit",
-            source_name: "test",
-            title: "T",
-            author: "u",
-            permalink: "/",
-            created_utc: 0.0,
-            media_count: 0,
-        })
-        .unwrap();
-        db.rollback().unwrap();
-        assert!(!db.is_downloaded("tx2").unwrap());
     }
 }

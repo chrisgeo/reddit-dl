@@ -1,20 +1,25 @@
+use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
-use std::path::Path;
-use std::sync::Arc;
-use tokio::sync::RwLock;
+use tokio::sync::Mutex;
 
+use super::media::check_status;
 use crate::error::{Error, Result};
 
-/// Cached RedGifs auth token, shared across downloads in a session.
-#[derive(Clone)]
+/// RedGifs API client that caches the auth token for the session.
 pub struct RedGifsClient {
     http_client: reqwest::Client,
-    token: Arc<RwLock<Option<TokenData>>>,
+    token: Mutex<Option<TokenData>>,
 }
 
 struct TokenData {
     access_token: String,
-    expires_at: chrono::DateTime<chrono::Utc>,
+    expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenResponse {
+    #[serde(alias = "access_token")]
+    token: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -24,8 +29,6 @@ struct GifResponse {
 
 #[derive(Debug, Deserialize)]
 struct GifData {
-    #[allow(dead_code)]
-    id: String,
     urls: GifUrls,
 }
 
@@ -43,136 +46,72 @@ impl RedGifsClient {
     pub fn new(http_client: reqwest::Client) -> Self {
         Self {
             http_client,
-            token: Arc::new(RwLock::new(None)),
+            token: Mutex::new(None),
         }
     }
 
-    /// Get a valid auth token, fetching a new one if needed.
-    async fn get_token(&self) -> Result<String> {
-        // Check if we have a valid cached token
-        {
-            let guard = self.token.read().await;
-            if let Some(ref td) = *guard {
-                if td.expires_at > chrono::Utc::now() + chrono::Duration::seconds(60) {
-                    return Ok(td.access_token.clone());
-                }
+    /// Get a valid auth token, fetching a new one if needed. A token equal to
+    /// `rejected` is never reused.
+    async fn get_token(&self, rejected: Option<&str>) -> Result<String> {
+        // Hold the lock during the fetch so concurrent downloads share one token.
+        let mut cached = self.token.lock().await;
+        if let Some(td) = cached.as_ref() {
+            if td.expires_at > Utc::now() && Some(td.access_token.as_str()) != rejected {
+                return Ok(td.access_token.clone());
             }
         }
 
-        // Fetch new token
         let resp = self
             .http_client
             .get("https://api.redgifs.com/v2/auth/temporary")
-            .header("User-Agent", "reddit-dl/0.1.0")
             .send()
             .await?;
-
         if !resp.status().is_success() {
             return Err(Error::Auth(format!(
                 "RedGifs auth failed with status {}",
                 resp.status()
             )));
         }
+        let body: TokenResponse = resp.json().await?;
 
-        // Parse — RedGifs returns {"token": "..."}
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| Error::Auth(format!("RedGifs auth parse error: {}", e)))?;
-
-        let access_token = body
-            .get("token")
-            .and_then(|v| v.as_str())
-            .or_else(|| body.get("access_token").and_then(|v| v.as_str()))
-            .ok_or_else(|| Error::Auth("RedGifs auth response missing token field".to_string()))?
-            .to_string();
-
-        let td = TokenData {
-            access_token: access_token.clone(),
-            expires_at: chrono::Utc::now() + chrono::Duration::seconds(3600),
-        };
-        *self.token.write().await = Some(td);
-
-        Ok(access_token)
+        *cached = Some(TokenData {
+            access_token: body.token.clone(),
+            expires_at: Utc::now() + Duration::minutes(59),
+        });
+        Ok(body.token)
     }
 
-    /// Download a RedGifs video to the given path.
-    /// Extracts the gif ID from the URL, fetches metadata, downloads HD video.
-    pub async fn download(&self, url: &str, path: &Path) -> Result<()> {
+    /// Look up the direct media URL for a RedGifs page, best quality first.
+    pub async fn resolve_url(&self, url: &str) -> Result<String> {
         let gif_id = extract_gif_id(url)
-            .ok_or_else(|| Error::Other(format!("Could not extract RedGifs ID from: {}", url)))?;
+            .ok_or_else(|| Error::Permanent(format!("Could not extract RedGifs ID from: {}", url)))?
+            .to_lowercase();
+        let api_url = format!("https://api.redgifs.com/v2/gifs/{}", gif_id);
 
-        let token = self.get_token().await?;
+        let token = self.get_token(None).await?;
+        let mut resp = self.get_gif(&api_url, &token).await?;
+        if resp.status().as_u16() == 401 {
+            let token = self.get_token(Some(&token)).await?;
+            resp = self.get_gif(&api_url, &token).await?;
+        }
+        check_status(&resp, &api_url)?;
 
-        let api_url = format!("https://api.redgifs.com/v2/gifs/{}", gif_id.to_lowercase());
-        let resp = self
+        let urls = resp.json::<GifResponse>().await?.gif.urls;
+        urls.hd
+            .or(urls.sd)
+            .or(urls.gif)
+            .ok_or_else(|| Error::Permanent(format!("RedGifs has no download URL for {}", gif_id)))
+    }
+
+    async fn get_gif(&self, api_url: &str, token: &str) -> Result<reqwest::Response> {
+        Ok(self
             .http_client
-            .get(&api_url)
-            .header("Authorization", format!("Bearer {}", token))
+            .get(api_url)
+            .bearer_auth(token)
             .header("Referer", "https://www.redgifs.com/")
             .header("Origin", "https://www.redgifs.com")
-            .header("User-Agent", "reddit-dl/0.1.0")
             .send()
-            .await?;
-
-        let status = resp.status();
-
-        // On 401, clear cached token and retry once
-        if status.as_u16() == 401 {
-            *self.token.write().await = None;
-            let token = self.get_token().await?;
-
-            let resp = self
-                .http_client
-                .get(&api_url)
-                .header("Authorization", format!("Bearer {}", token))
-                .header("Referer", "https://www.redgifs.com/")
-                .header("Origin", "https://www.redgifs.com")
-                .header("User-Agent", "reddit-dl/0.1.0")
-                .send()
-                .await?;
-
-            if !resp.status().is_success() {
-                return Err(Error::Other(format!(
-                    "RedGifs API returned {} for gif {} (after token refresh)",
-                    resp.status(),
-                    gif_id
-                )));
-            }
-
-            let gif_resp: GifResponse = resp
-                .json()
-                .await
-                .map_err(|e| Error::Other(format!("Failed to parse RedGifs response: {}", e)))?;
-
-            return self.download_best_quality(&gif_resp.gif.urls, path).await;
-        }
-
-        if !status.is_success() {
-            return Err(Error::Other(format!(
-                "RedGifs API returned {} for gif {}",
-                status, gif_id
-            )));
-        }
-
-        let gif_resp: GifResponse = resp
-            .json()
-            .await
-            .map_err(|e| Error::Other(format!("Failed to parse RedGifs response: {}", e)))?;
-
-        self.download_best_quality(&gif_resp.gif.urls, path).await
-    }
-
-    /// Download the best available quality: hd → sd → gif
-    async fn download_best_quality(&self, urls: &GifUrls, path: &Path) -> Result<()> {
-        let download_url = urls
-            .hd
-            .as_deref()
-            .or(urls.sd.as_deref())
-            .or(urls.gif.as_deref())
-            .ok_or_else(|| Error::Other("RedGifs response has no download URLs".to_string()))?;
-
-        super::media::download_direct(&self.http_client, download_url, path).await
+            .await?)
     }
 }
 

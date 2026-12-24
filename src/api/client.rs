@@ -27,21 +27,18 @@ fn is_transient_network_error(e: &reqwest::Error) -> bool {
 
 impl RedditClient {
     pub async fn new(config: &AuthConfig) -> Result<Self> {
-        let user_agent = format!("linux:reddit-dl:0.1.0 (by /u/{})", config.username);
+        let user_agent = format!(
+            "linux:reddit-dl:{} (by /u/{})",
+            env!("CARGO_PKG_VERSION"),
+            config.username
+        );
 
         let client = reqwest::Client::builder()
             .user_agent(&user_agent)
             .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(Error::Http)?;
+            .build()?;
 
-        let token = authenticate(
-            &config.client_id,
-            &config.client_secret,
-            &config.username,
-            &config.password,
-        )
-        .await?;
+        let token = authenticate(&client, config).await?;
 
         Ok(Self {
             client,
@@ -52,13 +49,7 @@ impl RedditClient {
     }
 
     async fn refresh_token(&self) -> Result<()> {
-        let token = authenticate(
-            &self.auth_config.client_id,
-            &self.auth_config.client_secret,
-            &self.auth_config.username,
-            &self.auth_config.password,
-        )
-        .await?;
+        let token = authenticate(&self.client, &self.auth_config).await?;
         *self.token.write().await = token;
         Ok(())
     }
@@ -175,9 +166,7 @@ impl RedditClient {
                     continue;
                 }
 
-                return Err(Error::RateLimit {
-                    retry_after: Some(retry_after),
-                });
+                return Err(Error::RateLimit { retry_after });
             }
 
             // 500/502/503/504: transient server errors, exponential backoff
@@ -192,6 +181,10 @@ impl RedditClient {
                 );
                 tokio::time::sleep(backoff).await;
                 continue;
+            }
+
+            if matches!(status_u16, 403 | 404) {
+                return Err(Error::Permanent(format!("HTTP {} for {}", status, url)));
             }
 
             return Err(Error::Other(format!(

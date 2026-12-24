@@ -4,12 +4,29 @@ pub mod saved;
 pub mod subreddit;
 pub mod user;
 
+use std::future::Future;
+
 use async_trait::async_trait;
 
+use crate::api::endpoints::{self, PostPage};
 use crate::api::RedditClient;
 use crate::config::SourcesConfig;
 use crate::error::Result;
 use crate::post::Post;
+
+/// Reddit returns at most 100 items per listing page.
+const PAGE_SIZE: usize = 100;
+
+/// Posts fetched per user by the friends and follows sources when no limit is given.
+const DEFAULT_PER_USER_LIMIT: u32 = 25;
+
+/// Posts returned by a source, newest first.
+pub struct Fetched {
+    pub posts: Vec<Post>,
+    /// False when the limit cut the listing short. The cursor must not advance
+    /// then, or the posts between it and the old cursor are never fetched.
+    pub complete: bool,
+}
 
 /// A source of Reddit posts to download
 #[async_trait]
@@ -22,13 +39,83 @@ pub trait Source: Send + Sync {
 
     /// Fetch posts from this source.
     /// If `cursor` is Some, stop when reaching that post fullname.
-    /// Returns posts newest-first.
     async fn fetch_posts(
         &self,
         client: &RedditClient,
         cursor: Option<&str>,
         limit: Option<u32>,
-    ) -> Result<Vec<Post>>;
+    ) -> Result<Fetched>;
+}
+
+/// Walk a listing page by page until the cursor, the limit or the end.
+async fn paginate<F, Fut>(
+    cursor: Option<&str>,
+    limit: Option<u32>,
+    mut fetch_page: F,
+) -> Result<Fetched>
+where
+    F: FnMut(Option<String>, u32) -> Fut,
+    Fut: Future<Output = Result<PostPage>>,
+{
+    let max_posts = limit.map_or(usize::MAX, |l| l as usize);
+    let mut posts = Vec::new();
+    let mut after = None;
+
+    while posts.len() < max_posts {
+        let page_size = PAGE_SIZE.min(max_posts - posts.len()) as u32;
+        let (page, next) = fetch_page(after, page_size).await?;
+
+        for post in page {
+            if cursor == Some(post.name.as_str()) {
+                return Ok(Fetched {
+                    posts,
+                    complete: true,
+                });
+            }
+            posts.push(post);
+        }
+
+        if next.is_none() {
+            return Ok(Fetched {
+                posts,
+                complete: true,
+            });
+        }
+        after = next;
+    }
+
+    Ok(Fetched {
+        posts,
+        complete: false,
+    })
+}
+
+/// Fetch the latest posts of each user. A single cursor cannot cover several
+/// users, so repeats are left to the dedup check.
+async fn fetch_latest_from_users(
+    client: &RedditClient,
+    usernames: &[String],
+    limit: Option<u32>,
+) -> Fetched {
+    let limit = Some(limit.unwrap_or(DEFAULT_PER_USER_LIMIT));
+    let mut posts = Vec::new();
+
+    for username in usernames {
+        tracing::debug!("Fetching posts from user: {}", username);
+        let result = paginate(None, limit, |after, page_size| async move {
+            endpoints::get_user_posts(client, username, after.as_deref(), page_size).await
+        })
+        .await;
+        match result {
+            Ok(fetched) => posts.extend(fetched.posts),
+            Err(e) => tracing::warn!("Failed to fetch posts for user {}: {}", username, e),
+        }
+    }
+
+    Fetched {
+        posts,
+        complete: true,
+    }
 }
 
 /// Build the list of sources to sync.
@@ -45,50 +132,42 @@ pub fn build_sources(
     username: &str,
     cli_sources: &[String],
 ) -> Vec<Box<dyn Source>> {
-    // Explicit --source flags: build exactly what was requested.
     if !cli_sources.is_empty() {
-        let mut sources: Vec<Box<dyn Source>> = Vec::new();
-        for src in cli_sources {
-            if let Some(target) = src.strip_prefix("user:") {
-                sources.push(Box::new(user::UserSource::new(target.to_string())));
-            } else if let Some(target) = src.strip_prefix("subreddit:") {
-                sources.push(Box::new(subreddit::SubredditSource::new(
-                    target.to_string(),
-                )));
-            } else {
-                match src.as_str() {
-                    "friends" => {
-                        sources.push(Box::new(friends::FriendsSource::new(username.to_string())))
-                    }
-                    "follows" => {
-                        sources.push(Box::new(follows::FollowsSource::new(username.to_string())))
-                    }
-                    "saved" => {
-                        sources.push(Box::new(saved::SavedSource::new(username.to_string())))
-                    }
-                    other => {
-                        tracing::warn!("Unknown source '{}', skipping", other);
-                    }
-                }
-            }
+        return cli_sources
+            .iter()
+            .filter_map(|src| parse_source(src, username))
+            .collect();
+    }
+
+    [
+        (config.friends, "friends"),
+        (config.follows, "follows"),
+        (config.saved, "saved"),
+    ]
+    .into_iter()
+    .filter(|(enabled, _)| *enabled)
+    .filter_map(|(_, src)| parse_source(src, username))
+    .collect()
+}
+
+fn parse_source(src: &str, username: &str) -> Option<Box<dyn Source>> {
+    if let Some(target) = src.strip_prefix("user:") {
+        return Some(Box::new(user::UserSource::new(target.to_string())));
+    }
+    if let Some(target) = src.strip_prefix("subreddit:") {
+        return Some(Box::new(subreddit::SubredditSource::new(
+            target.to_string(),
+        )));
+    }
+    match src {
+        "friends" => Some(Box::new(friends::FriendsSource)),
+        "follows" => Some(Box::new(follows::FollowsSource)),
+        "saved" => Some(Box::new(saved::SavedSource::new(username.to_string()))),
+        other => {
+            tracing::warn!("Unknown source '{}', skipping", other);
+            None
         }
-        return sources;
     }
-
-    // No --source flags: use config defaults.
-    let mut sources: Vec<Box<dyn Source>> = Vec::new();
-
-    if config.friends {
-        sources.push(Box::new(friends::FriendsSource::new(username.to_string())));
-    }
-    if config.follows {
-        sources.push(Box::new(follows::FollowsSource::new(username.to_string())));
-    }
-    if config.saved {
-        sources.push(Box::new(saved::SavedSource::new(username.to_string())));
-    }
-
-    sources
 }
 
 #[cfg(test)]
@@ -245,5 +324,56 @@ mod tests {
         let sources = build_sources(&config_all_off(), "testuser", &flags);
         // No dedup — callers responsibility if they care
         assert_eq!(sources.len(), 2);
+    }
+
+    // ── paginate ─────────────────────────────────────────────────────────────
+
+    fn post(id: &str) -> Post {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": id, "title": "T", "permalink": "/", "created_utc": 0.0
+        }))
+        .unwrap()
+    }
+
+    async fn run(
+        pages: &[&[&str]],
+        cursor: Option<&str>,
+        limit: Option<u32>,
+    ) -> (Vec<String>, bool) {
+        let fetched = paginate(cursor, limit, |after, page_size| async move {
+            let index: usize = after.map_or(0, |a| a.parse().unwrap());
+            let page = pages[index]
+                .iter()
+                .take(page_size as usize)
+                .map(|id| post(id))
+                .collect();
+            let next = (index + 1 < pages.len()).then(|| (index + 1).to_string());
+            Ok((page, next))
+        })
+        .await
+        .unwrap();
+        let names = fetched.posts.into_iter().map(|p| p.name).collect();
+        (names, fetched.complete)
+    }
+
+    #[tokio::test]
+    async fn paginate_continues_past_empty_pages() {
+        let (names, complete) = run(&[&["a"], &[], &["b"]], None, None).await;
+        assert_eq!(names, ["a", "b"]);
+        assert!(complete);
+    }
+
+    #[tokio::test]
+    async fn paginate_stops_at_cursor() {
+        let (names, complete) = run(&[&["a", "b"], &["c"]], Some("b"), None).await;
+        assert_eq!(names, ["a"]);
+        assert!(complete);
+    }
+
+    #[tokio::test]
+    async fn paginate_is_incomplete_when_limit_is_hit_before_cursor() {
+        let (names, complete) = run(&[&["a", "b"], &["c"], &["d"]], Some("d"), Some(3)).await;
+        assert_eq!(names, ["a", "b", "c"]);
+        assert!(!complete);
     }
 }
