@@ -21,25 +21,20 @@ pub struct AuthConfig {
     pub password: String,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Deserialize, Clone)]
 pub struct OutputConfig {
     #[serde(default = "default_output_dir")]
     pub directory: String,
-    #[serde(default = "default_true")]
-    pub create_subdirs: bool,
 }
 
 impl Default for OutputConfig {
     fn default() -> Self {
         Self {
             directory: default_output_dir(),
-            create_subdirs: true,
         }
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Deserialize, Clone)]
 pub struct DownloadConfig {
     #[serde(default = "default_max_concurrent")]
@@ -48,7 +43,7 @@ pub struct DownloadConfig {
     pub include_metadata: bool,
     #[serde(default)]
     pub include_comments: bool,
-    #[serde(default = "default_file_naming")]
+    #[serde(default)]
     pub file_naming: FileNaming,
     #[serde(default)]
     pub imgur_client_id: Option<String>,
@@ -96,10 +91,6 @@ fn default_true() -> bool {
 
 fn default_max_concurrent() -> usize {
     5
-}
-
-fn default_file_naming() -> FileNaming {
-    FileNaming::Id
 }
 
 impl Config {

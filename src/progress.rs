@@ -27,7 +27,7 @@ impl ProgressTracker {
     }
 
     /// Create a progress bar for the download phase (total is known).
-    /// Format: "[friends/alice] ████░░░░ 15/50 posts (3 downloaded, 12 skipped)"
+    /// Format: "[friends/alice] ████░░░░ 15/50 posts (3 downloaded, 12 skipped, 0 failed)"
     pub fn add_source_bar(&self, source_type: &str, source_name: &str, total: u64) -> ProgressBar {
         let pb = self.multi.add(ProgressBar::new(total));
         let style =
@@ -37,7 +37,6 @@ impl ProgressTracker {
 
         pb.set_style(style);
         pb.set_prefix(format!("[{}/{}]", source_type, source_name));
-        pb.set_message("0 downloaded, 0 skipped");
         pb
     }
 }

@@ -1,19 +1,18 @@
-use crate::error::{Error, Result};
-use serde::Deserialize;
 use std::path::Path;
 
-/// Imgur API response for a single image
+use serde::Deserialize;
+
+use super::media::{self, ext_from_mime};
+use super::resolver::{extension_from_url, IMAGE_EXTENSIONS};
+use crate::error::{Error, Result};
+
 #[derive(Debug, Deserialize)]
 struct ImgurResponse<T> {
     data: T,
-    #[allow(dead_code)]
-    success: bool,
 }
 
 #[derive(Debug, Deserialize)]
 struct ImgurImage {
-    #[allow(dead_code)]
-    id: String,
     link: String,
     #[serde(default)]
     mp4: Option<String>,
@@ -27,14 +26,6 @@ struct ImgurAlbum {
     images: Vec<ImgurImage>,
 }
 
-/// Download a single Imgur image.
-/// Resolves imgur.com/HASH → i.imgur.com/HASH.ext
-/// Handles .gifv → .mp4 conversion.
-pub async fn download_single(http_client: &reqwest::Client, url: &str, path: &Path) -> Result<()> {
-    let (download_url, _ext) = resolve_single_url(url);
-    super::media::download_direct(http_client, &download_url, path).await
-}
-
 /// Download all images in an Imgur album.
 /// Requires client_id for the Imgur API.
 /// Returns the number of files downloaded.
@@ -45,7 +36,7 @@ pub async fn download_album(
     client_id: &str,
 ) -> Result<u32> {
     let album_hash = extract_album_hash(url)
-        .ok_or_else(|| Error::Other(format!("Could not extract album hash from: {}", url)))?;
+        .ok_or_else(|| Error::Permanent(format!("Could not extract album hash from: {}", url)))?;
 
     let api_url = format!("https://api.imgur.com/3/album/{}", album_hash);
     let resp = http_client
@@ -53,85 +44,48 @@ pub async fn download_album(
         .header("Authorization", format!("Client-ID {}", client_id))
         .send()
         .await?;
-
-    if !resp.status().is_success() {
-        return Err(Error::Other(format!(
-            "Imgur API returned {} for album {}",
-            resp.status(),
-            album_hash
-        )));
+    // 403 means the client ID was rejected, which the user can fix.
+    if resp.status().as_u16() == 403 {
+        return Err(Error::Auth(
+            "Imgur rejected the request; check imgur_client_id".to_string(),
+        ));
     }
+    media::check_status(&resp, &api_url)?;
+    let album: ImgurResponse<ImgurAlbum> = resp.json().await?;
 
-    let album_resp: ImgurResponse<ImgurAlbum> = resp
-        .json()
-        .await
-        .map_err(|e| Error::Other(format!("Failed to parse Imgur album response: {}", e)))?;
-
-    tokio::fs::create_dir_all(album_dir).await?;
-
-    let mut count = 0u32;
-    for (i, image) in album_resp.data.images.iter().enumerate() {
-        let number = i + 1;
-
+    let files = album.data.images.iter().enumerate().map(|(i, image)| {
         // Prefer mp4 for animated content, otherwise use the link
-        let download_url = image.mp4.as_deref().unwrap_or(&image.link);
-        let ext = extension_for_image(image);
-
-        let file_path = album_dir.join(format!("{}.{}", number, ext));
-
-        match super::media::download_direct(http_client, download_url, &file_path).await {
-            Ok(()) => count += 1,
-            Err(e) => {
-                tracing::warn!(
-                    "Failed to download album image {}/{}: {}",
-                    number,
-                    album_resp.data.images.len(),
-                    e
-                );
-            }
-        }
-    }
-
-    Ok(count)
+        let url = image.mp4.as_ref().unwrap_or(&image.link).clone();
+        (i + 1, url, extension_for_image(image))
+    });
+    media::download_numbered(http_client, album_dir, files).await
 }
 
 /// Extract the album hash from an Imgur URL.
-/// Handles: imgur.com/a/HASH, imgur.com/gallery/HASH
+/// Handles: imgur.com/a/HASH, imgur.com/gallery/HASH, imgur.com/gallery/some-title-HASH
 fn extract_album_hash(url: &str) -> Option<String> {
-    let url = url.split('?').next().unwrap_or(url);
-    let url = url.split('#').next().unwrap_or(url);
-    let url = url.trim_end_matches('/');
-
-    // Try /a/HASH or /gallery/HASH
-    for prefix in &["/a/", "/gallery/"] {
-        if let Some(pos) = url.find(prefix) {
-            let hash = &url[pos + prefix.len()..];
-            if !hash.is_empty() {
-                return Some(hash.to_string());
-            }
-        }
-    }
-    None
+    let url = url.split(['?', '#']).next()?;
+    let (_, rest) = url
+        .split_once("/a/")
+        .or_else(|| url.split_once("/gallery/"))?;
+    let hash = rest.split('/').next()?.rsplit('-').next()?;
+    (!hash.is_empty()).then(|| hash.to_string())
 }
 
 /// Resolve a single Imgur URL to a direct download URL + extension.
-fn resolve_single_url(url: &str) -> (String, String) {
-    // Already a direct i.imgur.com link with extension
-    if let Some(ext) = super::resolver::extension_from_url(url) {
-        if ["jpg", "jpeg", "png", "gif", "webp", "mp4", "gifv"].contains(&ext.as_str()) {
-            if ext == "gifv" {
-                return (url.replace(".gifv", ".mp4"), "mp4".to_string());
-            }
+/// Handles imgur.com/HASH → i.imgur.com/HASH.jpg and .gifv → .mp4.
+pub fn resolve_single_url(url: &str) -> (String, String) {
+    if let Some(ext) = extension_from_url(url) {
+        if ext == "gifv" {
+            return (url.replace(".gifv", ".mp4"), "mp4".to_string());
+        }
+        if IMAGE_EXTENSIONS.contains(&ext.as_str()) {
             return (url.to_string(), ext);
         }
     }
 
-    // imgur.com/HASH → i.imgur.com/HASH.jpg
-    let hash = url
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or("unknown");
+    let page = url.split(['?', '#']).next().unwrap_or(url);
+    let hash = page.trim_end_matches('/').rsplit('/').next().unwrap_or("");
     (
         format!("https://i.imgur.com/{}.jpg", hash),
         "jpg".to_string(),
@@ -143,17 +97,13 @@ fn extension_for_image(image: &ImgurImage) -> String {
     if image.mp4.is_some() {
         return "mp4".to_string();
     }
-    if let Some(ref mime) = image.mime_type {
-        match mime.as_str() {
-            "image/jpeg" | "image/jpg" => return "jpg".to_string(),
-            "image/png" => return "png".to_string(),
-            "image/gif" => return "gif".to_string(),
-            "image/webp" => return "webp".to_string(),
-            "video/mp4" => return "mp4".to_string(),
-            _ => {}
-        }
-    }
-    super::resolver::extension_from_url(&image.link).unwrap_or_else(|| "jpg".to_string())
+    image
+        .mime_type
+        .as_deref()
+        .and_then(ext_from_mime)
+        .map(str::to_string)
+        .or_else(|| extension_from_url(&image.link))
+        .unwrap_or_else(|| "jpg".to_string())
 }
 
 // ── tests ─────────────────────────────────────────────────────────────────────
@@ -244,21 +194,27 @@ mod tests {
     }
 
     #[test]
-    fn resolve_single_url_hash_only_with_trailing_slash() {
-        // trailing slash gets trimmed; rsplit picks last non-empty segment
-        let (url, _ext) = resolve_single_url("https://imgur.com/AbCdEfG/");
-        // The trailing slash causes rsplit('/').next() to return "" so the hash
-        // comes out as the empty segment — document the actual behaviour:
-        // the function falls back to "unknown" in that case.
-        // This also serves as a regression test.
-        assert!(url.starts_with("https://i.imgur.com/"));
+    fn resolve_single_url_ignores_trailing_slash_query_and_fragment() {
+        for url in [
+            "https://imgur.com/AbCdEfG/",
+            "https://imgur.com/AbCdEfG?ref=share",
+            "https://imgur.com/AbCdEfG#0",
+        ] {
+            let (url, _ext) = resolve_single_url(url);
+            assert_eq!(url, "https://i.imgur.com/AbCdEfG.jpg");
+        }
+    }
+
+    #[test]
+    fn extract_album_hash_with_title_slug() {
+        let hash = extract_album_hash("https://imgur.com/gallery/some-album-title-XyZ1234");
+        assert_eq!(hash, Some("XyZ1234".to_string()));
     }
 
     // ── extension_for_image ───────────────────────────────────────────────────
 
     fn make_image(link: &str, mp4: Option<&str>, mime_type: Option<&str>) -> ImgurImage {
         ImgurImage {
-            id: "test".to_string(),
             link: link.to_string(),
             mp4: mp4.map(|s| s.to_string()),
             mime_type: mime_type.map(|s| s.to_string()),

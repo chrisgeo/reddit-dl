@@ -34,8 +34,6 @@ pub struct Post {
     pub media_metadata: Option<HashMap<String, MediaMetadataItem>>,
     #[serde(default)]
     pub media: Option<Media>,
-    #[serde(default)]
-    pub preview: Option<Preview>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -46,7 +44,6 @@ pub struct GalleryData {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct GalleryItem {
     pub media_id: String,
-    pub id: i64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -69,10 +66,6 @@ pub struct MediaSource {
     pub gif: Option<String>,
     #[serde(default)]
     pub mp4: Option<String>,
-    #[serde(default)]
-    pub x: Option<i32>, // width
-    #[serde(default)]
-    pub y: Option<i32>, // height
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -84,33 +77,9 @@ pub struct Media {
 pub struct RedditVideo {
     pub fallback_url: String,
     #[serde(default)]
-    pub dash_url: Option<String>,
-    #[serde(default)]
-    pub height: Option<i32>,
-    #[serde(default)]
-    pub width: Option<i32>,
-    #[serde(default)]
-    pub duration: Option<i32>,
-    #[serde(default)]
     pub is_gif: bool,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct Preview {
     #[serde(default)]
-    pub images: Vec<PreviewImage>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct PreviewImage {
-    pub source: PreviewSource,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct PreviewSource {
-    pub url: String,
-    pub width: i32,
-    pub height: i32,
+    pub has_audio: Option<bool>,
 }
 
 impl Post {
